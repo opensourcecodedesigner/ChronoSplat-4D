@@ -1,0 +1,39 @@
+# Python / Environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Third-party reference clones (per architecture spec)
+third_party/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Outputs, checkpoints, datasets, benchmarks
+outputs/
+checkpoints/
+data/
+*.splat
+*.c4d
+*.ply
+*.pt
+*.pth
+*.log
+
+.venv/
+.pytest_cache/
+data/
+outputs/
+uploads/
+*.mp4
+frontend/node_modules/
+frontend/dist/
+chrono-splat-4d/
+!frontend/public/demo.c4d

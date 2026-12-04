@@ -1,0 +1,105 @@
+# ChronoSplat-4D: RTX 4050 Laptop (6GB VRAM) Deterministic Configuration
+seed: 42
+
+hardware:
+  device: "cuda"
+  gpu_name_expected: "RTX 4050"
+  total_vram_gb: 6.0
+  vram_ceiling_gb: 4.2
+  vram_emergency_prune_gb: 3.6
+  mixed_precision: true
+  amp_dtype: "float16"
+
+gaussian_store:
+  max_splats: 180000
+  init_splats: 30000
+  sh_degree: 2
+  min_opacity: 0.015
+  max_world_scale: 0.35
+  min_world_scale: 0.0005
+  prune_interval: 100
+  densify_interval: 100
+  densify_from_iter: 200
+  densify_until_iter: 2000
+  grad_threshold: 0.00025
+  opacity_reset_interval: 1200
+  percent_dense: 0.01
+
+hexplane:
+  # Multi-resolution 4D grid resolutions [X, Y, Z, T]
+  base_resolution: [32, 32, 32, 16]
+  multires: [1, 2, 4]
+  feature_dim: 16
+  aabb_min: [-2.0, -2.0, -2.0, 0.0]
+  aabb_max: [2.0, 2.0, 2.0, 1.0]
+  reduce: "prod_sum"
+
+deformation:
+  hidden_dim: 64
+  num_layers: 2
+  time_embed_dim: 16
+  pos_delta_scale: 2.0
+  scale_delta_scale: 0.5
+  rot_delta_scale: 0.5
+  zero_init_output: true
+
+forecaster:
+  horizon_sec: 1.5
+  num_future_steps: 15
+  history_samples: 6
+  velocity_damping: 0.75
+  max_anchor_splats: 1024
+  min_motion_threshold: 0.06
+  spatial_smooth_k: 12
+  spatial_smooth_sigma: 0.25
+  curvature_blend: 0.85
+  max_angular_vel: 4.0
+  max_step_displacement: 0.08
+  max_total_displacement: 0.90
+  max_fit_error: 0.15
+  active_bounds_min: [-1.85, -1.25, -1.85]
+  active_bounds_max: [1.85, 0.75, 1.85]
+
+rasterizer:
+  width: 960
+  height: 540
+  near_plane: 0.05
+  far_plane: 100.0
+  packed: true
+  absgrad: false
+  antialiased: false
+  background: [0.04, 0.05, 0.08]
+
+trainer:
+  iterations: 2400
+  warmup_static_iters: 150
+  batch_size: 1
+  lr_means: 0.00035
+  lr_scales: 0.005
+  lr_quats: 0.001
+  lr_opacities: 0.05
+  lr_sh0: 0.003
+  lr_shN: 0.0002
+  lr_hexplane: 0.005
+  lr_deformation: 0.0012
+  ssim_weight: 0.2
+  temporal_tv_weight: 0.002
+  velocity_smooth_weight: 0.001
+  log_interval: 100
+  use_bf16: true
+  use_fused_adam: true
+  coarse_to_fine: true
+  static_dynamic_masking: true
+  motion_threshold: 0.004
+  min_dynamic_ratio: 0.15
+  lambda_opacity_entropy: 0.0001
+  scale_clamp_interval: 250
+  scale_shrink_factor: 0.92
+
+streaming:
+  host: "127.0.0.1"
+  port: 8765
+  target_fps: 30
+  max_stream_splats: 120000
+  trajectory_stride: 16
+  playback_duration_sec: 4.0
