@@ -1,15 +1,30 @@
+import type { CameraKeyframe } from "../editor/CameraDirector.ts";
+import type { SplatCleanStats, SplatFilterParams } from "../editor/SplatEditor.ts";
+import { isSplatImportFile } from "../io/SplatImporter.ts";
 import type { FrameTelemetry, IngestStatusMessage, TrackedObjectMemory } from "../net/StreamClient.ts";
 
 export type RenderMode = "rgb" | "lidar" | "xray" | "echo";
 export type CameraPreset = "ego" | "chase" | "top" | "orbit";
-export type StreamSource = "replay" | "webcam";
 
 export interface HudCallbacks {
   onMode: (mode: RenderMode) => void;
   onCamera: (camera: CameraPreset) => void;
   onToggleGrid: (visible: boolean) => void;
-  onSelectSource: (source: StreamSource) => void;
-  onUploadFile: (file: File) => void;
+  onReplayDefault: () => void;
+  onOpenSplatFiles: (files: FileList) => void;
+  onUploadVideo: (file: File) => void;
+  onFilterChange: (params: Partial<SplatFilterParams>) => void;
+  onResetFilters: () => void;
+  onExportC4D: () => void;
+  onExportSplat: () => void;
+  onExportPly: () => void;
+  onToggleRecord: () => void;
+  onAddKeyframe: () => void;
+  onJumpKeyframe: (id: number) => void;
+  onDeleteKeyframe: (id: number) => void;
+  onClearKeyframes: () => void;
+  onTogglePreviewPath: () => void;
+  onRenderPath: () => void;
 }
 
 export class TelemetryHUD {
@@ -21,10 +36,11 @@ export class TelemetryHUD {
   private readonly vramTextEl: HTMLElement;
   private readonly vramFillEl: HTMLElement;
   private readonly modeButtons: NodeListOf<HTMLButtonElement>;
-  private readonly sourceButtons: NodeListOf<HTMLButtonElement>;
+  private readonly replayBtn: HTMLButtonElement;
   private readonly cameraSelect: HTMLSelectElement;
   private readonly gridToggleBtn: HTMLButtonElement;
-  private readonly fileInput: HTMLInputElement;
+  private readonly splatFileInput: HTMLInputElement;
+  private readonly videoFileInput: HTMLInputElement;
   private readonly ingestWrap: HTMLDivElement;
   private readonly ingestCard: HTMLDivElement;
   private readonly oceanPre: HTMLPreElement;
@@ -38,8 +54,28 @@ export class TelemetryHUD {
   private readonly memoryPoseEl: HTMLSpanElement;
   private readonly memoryVelEl: HTMLSpanElement;
   private readonly memoryVisEl: HTMLSpanElement;
+  private readonly cleanerToggleBtn: HTMLButtonElement;
+  private readonly cleanerBody: HTMLDivElement;
+  private readonly cleanerBadgeEl: HTMLSpanElement;
+  private readonly opaSlider: HTMLInputElement;
+  private readonly opaValEl: HTMLSpanElement;
+  private readonly scaleSlider: HTMLInputElement;
+  private readonly scaleValEl: HTMLSpanElement;
+  private readonly cropBoxBtn: HTMLButtonElement;
+  private readonly cropSliders: Record<string, HTMLInputElement>;
+  private readonly cleanerStatsEl: HTMLDivElement;
+  private readonly recClipBtn: HTMLButtonElement;
+  private readonly directorToggleBtn: HTMLButtonElement;
+  private readonly directorBody: HTMLDivElement;
+  private readonly directorCountEl: HTMLSpanElement;
+  private readonly kfListEl: HTMLDivElement;
+  private readonly previewPathBtn: HTMLButtonElement;
+  private readonly renderPathBtn: HTMLButtonElement;
 
   private gridVisible = false;
+  private cleanerExpanded = true;
+  private directorExpanded = true;
+  private cropBoxVisible = false;
   private hidePillTimer: number | null = null;
   private dragDepth = 0;
   private oceanAnimId = 0;
@@ -62,36 +98,105 @@ export class TelemetryHUD {
         </div>
         <div class="vram-track"><div id="hud-vram-fill" class="vram-fill"></div></div>
         <div class="source-switcher" role="group" aria-label="Input source">
-          <button class="source-btn active" data-source="replay" type="button">REPLAY</button>
-          <button class="source-btn" data-source="webcam" type="button"><span class="live-pulse"></span>LIVE CAM</button>
+          <button id="btn-replay" class="source-btn active" type="button">REPLAY</button>
+          <button id="btn-open-files" class="source-btn" type="button">OPEN FILE(S)</button>
           <button id="btn-upload-mp4" class="source-btn" type="button">UPLOAD MP4</button>
+          <input id="splat-open-input" type="file" accept=".c4d,.splat,.ply" multiple hidden />
           <input id="video-upload-input" type="file" accept=".mp4,.mov,.webm,video/*" hidden />
         </div>
       </section>
-      <section class="showcase-dock micro-panel" aria-label="View controls">
-        <div class="dock-heading">RENDER PIPELINE <span>01—04</span></div>
-        <div class="mode-pills" role="group" aria-label="Render mode">
-          <button class="mode-btn" data-mode="rgb" type="button"><kbd>1</kbd> RGB REALITY</button>
-          <button class="mode-btn" data-mode="lidar" type="button"><kbd>2</kbd> LIDAR SCAN</button>
-          <button class="mode-btn" data-mode="xray" type="button"><kbd>3</kbd> MOTION X-RAY</button>
-          <button class="mode-btn active" data-mode="echo" type="button"><kbd>4</kbd> CHRONO ECHO</button>
-        </div>
-        <div class="dock-controls-row">
-          <label class="camera-row"><span>CAMERA</span><select id="camera-preset"><option value="ego">EGO LENS</option><option value="chase">3RD-PERSON CHASE</option><option value="top">TOP-DOWN</option><option value="orbit">BULLET-TIME ORBIT</option></select></label>
-          <button id="grid-toggle" class="grid-toggle-btn" type="button" aria-pressed="false" title="Toggle floor grid (G)"><kbd>G</kbd> GRID</button>
-        </div>
-        <div id="spatial-memory-card" class="memory-card" style="display:none">
-          <div class="memory-head">
-            <span class="memory-title">SPATIAL MEMORY · <b id="mem-obj-id">OBJ-01</b></span>
-            <span id="mem-state-pill" class="memory-state-pill visible">VISIBLE</span>
+      <div class="right-dock-stack">
+        <section class="showcase-dock micro-panel" aria-label="View controls">
+          <div class="dock-heading">RENDER PIPELINE <span>01—04</span></div>
+          <div class="mode-pills" role="group" aria-label="Render mode">
+            <button class="mode-btn" data-mode="rgb" type="button"><kbd>1</kbd> RGB REALITY</button>
+            <button class="mode-btn" data-mode="lidar" type="button"><kbd>2</kbd> LIDAR SCAN</button>
+            <button class="mode-btn" data-mode="xray" type="button"><kbd>3</kbd> MOTION X-RAY</button>
+            <button class="mode-btn active" data-mode="echo" type="button"><kbd>4</kbd> CHRONO ECHO</button>
           </div>
-          <div class="memory-metrics">
-            <div class="memory-m"><span>POSE (M)</span><span id="mem-pose">--</span></div>
-            <div class="memory-m"><span>VEL</span><span id="mem-vel">-- m/s</span></div>
-            <div class="memory-m"><span>VIS</span><span id="mem-vis">--%</span></div>
+          <div class="dock-controls-row">
+            <label class="camera-row"><span>CAMERA</span><select id="camera-preset"><option value="ego">EGO LENS</option><option value="chase">3RD-PERSON CHASE</option><option value="top">TOP-DOWN</option><option value="orbit">BULLET-TIME ORBIT</option></select></label>
+            <button id="grid-toggle" class="grid-toggle-btn" type="button" aria-pressed="false" title="Toggle floor grid (G)"><kbd>G</kbd> GRID</button>
           </div>
-        </div>
-      </section>`;
+          <div id="spatial-memory-card" class="memory-card" style="display:none">
+            <div class="memory-head">
+              <span class="memory-title">SPATIAL MEMORY · <b id="mem-obj-id">OBJ-01</b></span>
+              <span id="mem-state-pill" class="memory-state-pill visible">VISIBLE</span>
+            </div>
+            <div class="memory-metrics">
+              <div class="memory-m"><span>POSE (M)</span><span id="mem-pose">--</span></div>
+              <div class="memory-m"><span>VEL</span><span id="mem-vel">-- m/s</span></div>
+              <div class="memory-m"><span>VIS</span><span id="mem-vis">--%</span></div>
+            </div>
+          </div>
+        </section>
+        <section class="studio-cleaner-dock micro-panel" aria-label="Studio Cleaner and Cropper">
+          <button id="btn-cleaner-toggle" class="cleaner-head" type="button" aria-expanded="true">
+            <span class="cleaner-title">STUDIO CLEANER</span>
+            <span id="cleaner-badge" class="cleaner-badge">100%</span>
+          </button>
+          <div id="cleaner-body" class="cleaner-body">
+            <div class="cleaner-slider-row">
+              <div class="ctrl-label"><span>MIN OPACITY</span><span id="opa-val">0.00</span></div>
+              <input id="sl-min-opa" type="range" min="0" max="0.50" step="0.01" value="0" />
+            </div>
+            <div class="cleaner-slider-row">
+              <div class="ctrl-label"><span>MAX SCALE</span><span id="scale-val">100%</span></div>
+              <input id="sl-max-scale" type="range" min="50" max="100" step="1" value="100" />
+            </div>
+            <div class="crop-header">
+              <span>3D CROP BOX</span>
+              <button id="btn-crop-box" class="crop-toggle-btn" type="button" aria-pressed="false">SHOW BOX</button>
+            </div>
+            <div class="crop-axes">
+              <div class="crop-axis-row">
+                <span class="axis-tag">X</span>
+                <input id="crop-xmin" type="range" min="0" max="1" step="0.01" value="0" aria-label="X Min" />
+                <input id="crop-xmax" type="range" min="0" max="1" step="0.01" value="1" aria-label="X Max" />
+              </div>
+              <div class="crop-axis-row">
+                <span class="axis-tag">Y</span>
+                <input id="crop-ymin" type="range" min="0" max="1" step="0.01" value="0" aria-label="Y Min" />
+                <input id="crop-ymax" type="range" min="0" max="1" step="0.01" value="1" aria-label="Y Max" />
+              </div>
+              <div class="crop-axis-row">
+                <span class="axis-tag">Z</span>
+                <input id="crop-zmin" type="range" min="0" max="1" step="0.01" value="0" aria-label="Z Min" />
+                <input id="crop-zmax" type="range" min="0" max="1" step="0.01" value="1" aria-label="Z Max" />
+              </div>
+            </div>
+            <div id="cleaner-stats" class="cleaner-stats">Kept: -- / -- (0% removed)</div>
+            <div class="cleaner-actions-exports">
+              <button id="btn-export-c4d" class="studio-btn primary" type="button">EXPORT .C4D</button>
+              <button id="btn-export-splat" class="studio-btn primary" type="button">EXPORT .SPLAT</button>
+              <button id="btn-export-ply" class="studio-btn primary" type="button">EXPORT .PLY</button>
+            </div>
+            <div class="cleaner-actions-secondary">
+              <button id="btn-cleaner-reset" class="studio-btn" type="button">RESET FILTERS</button>
+              <button id="btn-rec-clip" class="studio-btn rec" type="button">REC CLIP</button>
+            </div>
+          </div>
+        </section>
+        <section class="director-dock micro-panel" aria-label="Camera Keyframe Director">
+          <button id="btn-director-toggle" class="cleaner-head" type="button" aria-expanded="true">
+            <span class="cleaner-title">CAMERA DIRECTOR</span>
+            <span id="director-count" class="cleaner-badge">0 KF</span>
+          </button>
+          <div id="director-body" class="cleaner-body">
+            <div class="director-top-row">
+              <button id="btn-add-kf" class="studio-btn primary" type="button">+ KEYFRAME</button>
+              <button id="btn-clear-kf" class="studio-btn" type="button">CLEAR</button>
+            </div>
+            <div id="kf-list" class="kf-list">
+              <div class="kf-empty">Capture 2+ keyframes for spline orbit or 4D dolly</div>
+            </div>
+            <div class="director-play-row">
+              <button id="btn-preview-path" class="studio-btn" type="button">PREVIEW PATH</button>
+              <button id="btn-render-path" class="studio-btn rec" type="button">RENDER PATH (.WEBM)</button>
+            </div>
+          </div>
+        </section>
+      </div>`;
 
     this.ingestWrap = document.createElement("div");
     this.ingestWrap.className = "ingest-pill-wrap";
@@ -110,8 +215,8 @@ export class TelemetryHUD {
     this.dropOverlay.className = "dropzone-overlay";
     this.dropOverlay.innerHTML = `
       <div class="dropzone-card">
-        <div class="dropzone-title">DROP VIDEO TO RECONSTRUCT 4D</div>
-        <div class="dropzone-sub">.MP4 / .MOV / .WEBM -> FG DEPTH + 4D GAUSSIANS</div>
+        <div class="dropzone-title">DROP 4D SPLATS OR VIDEO</div>
+        <div class="dropzone-sub">.C4D / .SPLAT / .PLY (CLIENT STUDIO) · .MP4 / .MOV (LOCAL BACKEND)</div>
       </div>`;
     document.body.appendChild(this.dropOverlay);
 
@@ -123,10 +228,11 @@ export class TelemetryHUD {
     this.vramTextEl = root.querySelector("#hud-vram") as HTMLElement;
     this.vramFillEl = root.querySelector("#hud-vram-fill") as HTMLElement;
     this.modeButtons = root.querySelectorAll(".mode-btn");
-    this.sourceButtons = root.querySelectorAll(".source-btn[data-source]");
+    this.replayBtn = root.querySelector("#btn-replay") as HTMLButtonElement;
     this.cameraSelect = root.querySelector("#camera-preset") as HTMLSelectElement;
     this.gridToggleBtn = root.querySelector("#grid-toggle") as HTMLButtonElement;
-    this.fileInput = root.querySelector("#video-upload-input") as HTMLInputElement;
+    this.splatFileInput = root.querySelector("#splat-open-input") as HTMLInputElement;
+    this.videoFileInput = root.querySelector("#video-upload-input") as HTMLInputElement;
 
     this.ingestCard = this.ingestWrap.querySelector("#ingest-card") as HTMLDivElement;
     this.oceanPre = this.ingestWrap.querySelector("#ocean-ascii") as HTMLPreElement;
@@ -141,10 +247,53 @@ export class TelemetryHUD {
     this.memoryVelEl = root.querySelector("#mem-vel") as HTMLSpanElement;
     this.memoryVisEl = root.querySelector("#mem-vis") as HTMLSpanElement;
 
-    this.bindEvents(root.querySelector("#btn-upload-mp4") as HTMLButtonElement);
+    this.cleanerToggleBtn = root.querySelector("#btn-cleaner-toggle") as HTMLButtonElement;
+    this.cleanerBody = root.querySelector("#cleaner-body") as HTMLDivElement;
+    this.cleanerBadgeEl = root.querySelector("#cleaner-badge") as HTMLSpanElement;
+    this.opaSlider = root.querySelector("#sl-min-opa") as HTMLInputElement;
+    this.opaValEl = root.querySelector("#opa-val") as HTMLSpanElement;
+    this.scaleSlider = root.querySelector("#sl-max-scale") as HTMLInputElement;
+    this.scaleValEl = root.querySelector("#scale-val") as HTMLSpanElement;
+    this.cropBoxBtn = root.querySelector("#btn-crop-box") as HTMLButtonElement;
+    this.cropSliders = {
+      xmin: root.querySelector("#crop-xmin") as HTMLInputElement,
+      xmax: root.querySelector("#crop-xmax") as HTMLInputElement,
+      ymin: root.querySelector("#crop-ymin") as HTMLInputElement,
+      ymax: root.querySelector("#crop-ymax") as HTMLInputElement,
+      zmin: root.querySelector("#crop-zmin") as HTMLInputElement,
+      zmax: root.querySelector("#crop-zmax") as HTMLInputElement
+    };
+    this.cleanerStatsEl = root.querySelector("#cleaner-stats") as HTMLDivElement;
+    this.recClipBtn = root.querySelector("#btn-rec-clip") as HTMLButtonElement;
+    this.directorToggleBtn = root.querySelector("#btn-director-toggle") as HTMLButtonElement;
+    this.directorBody = root.querySelector("#director-body") as HTMLDivElement;
+    this.directorCountEl = root.querySelector("#director-count") as HTMLSpanElement;
+    this.kfListEl = root.querySelector("#kf-list") as HTMLDivElement;
+    this.previewPathBtn = root.querySelector("#btn-preview-path") as HTMLButtonElement;
+    this.renderPathBtn = root.querySelector("#btn-render-path") as HTMLButtonElement;
+
+    this.bindEvents(
+      root.querySelector("#btn-open-files") as HTMLButtonElement,
+      root.querySelector("#btn-upload-mp4") as HTMLButtonElement,
+      root.querySelector("#btn-cleaner-reset") as HTMLButtonElement,
+      root.querySelector("#btn-export-c4d") as HTMLButtonElement,
+      root.querySelector("#btn-export-splat") as HTMLButtonElement,
+      root.querySelector("#btn-export-ply") as HTMLButtonElement,
+      root.querySelector("#btn-add-kf") as HTMLButtonElement,
+      root.querySelector("#btn-clear-kf") as HTMLButtonElement
+    );
   }
 
-  private bindEvents(uploadBtn: HTMLButtonElement): void {
+  private bindEvents(
+    openFilesBtn: HTMLButtonElement,
+    uploadBtn: HTMLButtonElement,
+    resetFiltersBtn: HTMLButtonElement,
+    exportC4DBtn: HTMLButtonElement,
+    exportSplatBtn: HTMLButtonElement,
+    exportPlyBtn: HTMLButtonElement,
+    addKfBtn: HTMLButtonElement,
+    clearKfBtn: HTMLButtonElement
+  ): void {
     this.modeButtons.forEach((button) =>
       button.addEventListener("click", () => {
         const mode = button.dataset.mode as RenderMode;
@@ -152,24 +301,116 @@ export class TelemetryHUD {
       })
     );
 
-    this.sourceButtons.forEach((button) =>
-      button.addEventListener("click", () => {
-        const source = button.dataset.source as StreamSource;
-        this.callbacks.onSelectSource(source);
-      })
-    );
-
-    uploadBtn.addEventListener("click", () => {
-      this.fileInput.value = "";
-      this.fileInput.click();
+    this.replayBtn.addEventListener("click", () => {
+      this.replayBtn.classList.add("active");
+      this.callbacks.onReplayDefault();
     });
 
-    this.fileInput.addEventListener("change", () => {
-      const file = this.fileInput.files?.[0];
-      if (file) {
-        this.callbacks.onUploadFile(file);
+    openFilesBtn.addEventListener("click", () => {
+      this.splatFileInput.value = "";
+      this.splatFileInput.click();
+    });
+
+    this.splatFileInput.addEventListener("change", () => {
+      if (this.splatFileInput.files && this.splatFileInput.files.length > 0) {
+        this.callbacks.onOpenSplatFiles(this.splatFileInput.files);
       }
     });
+
+    uploadBtn.addEventListener("click", () => {
+      this.videoFileInput.value = "";
+      this.videoFileInput.click();
+    });
+
+    this.videoFileInput.addEventListener("change", () => {
+      const file = this.videoFileInput.files?.[0];
+      if (file) {
+        this.callbacks.onUploadVideo(file);
+      }
+    });
+
+    // Studio Cleaner & 3D Crop Box events
+    this.cleanerToggleBtn.addEventListener("click", () => {
+      this.cleanerExpanded = !this.cleanerExpanded;
+      this.cleanerBody.classList.toggle("collapsed", !this.cleanerExpanded);
+      this.cleanerToggleBtn.setAttribute("aria-expanded", String(this.cleanerExpanded));
+    });
+
+    this.opaSlider.addEventListener("input", () => {
+      const val = Number(this.opaSlider.value);
+      this.opaValEl.textContent = val.toFixed(2);
+      this.callbacks.onFilterChange({ minOpacity: val });
+    });
+
+    this.scaleSlider.addEventListener("input", () => {
+      const val = Math.round(Number(this.scaleSlider.value));
+      this.scaleValEl.textContent = `${val}%`;
+      this.callbacks.onFilterChange({ maxScalePct: val });
+    });
+
+    this.cropBoxBtn.addEventListener("click", () => {
+      this.cropBoxVisible = !this.cropBoxVisible;
+      this.cropBoxBtn.classList.toggle("active", this.cropBoxVisible);
+      this.cropBoxBtn.setAttribute("aria-pressed", String(this.cropBoxVisible));
+      this.cropBoxBtn.textContent = this.cropBoxVisible ? "HIDE BOX" : "SHOW BOX";
+      this.callbacks.onFilterChange({ showCropBox: this.cropBoxVisible });
+    });
+
+    const emitCrop = (changedAxis: "x" | "y" | "z", side: "min" | "max") => {
+      const minKey = `${changedAxis}min`;
+      const maxKey = `${changedAxis}max`;
+      let lo = Number(this.cropSliders[minKey].value);
+      let hi = Number(this.cropSliders[maxKey].value);
+      if (lo > hi - 0.02) {
+        if (side === "min") {
+          lo = Math.max(0, hi - 0.02);
+          this.cropSliders[minKey].value = lo.toFixed(2);
+        } else {
+          hi = Math.min(1, lo + 0.02);
+          this.cropSliders[maxKey].value = hi.toFixed(2);
+        }
+      }
+      if (!this.cropBoxVisible) {
+        this.cropBoxVisible = true;
+        this.cropBoxBtn.classList.add("active");
+        this.cropBoxBtn.setAttribute("aria-pressed", "true");
+        this.cropBoxBtn.textContent = "HIDE BOX";
+      }
+      this.callbacks.onFilterChange({
+        showCropBox: this.cropBoxVisible,
+        cropMin: [
+          Number(this.cropSliders.xmin.value),
+          Number(this.cropSliders.ymin.value),
+          Number(this.cropSliders.zmin.value)
+        ],
+        cropMax: [
+          Number(this.cropSliders.xmax.value),
+          Number(this.cropSliders.ymax.value),
+          Number(this.cropSliders.zmax.value)
+        ]
+      });
+    };
+
+    (["x", "y", "z"] as const).forEach((ax) => {
+      this.cropSliders[`${ax}min`].addEventListener("input", () => emitCrop(ax, "min"));
+      this.cropSliders[`${ax}max`].addEventListener("input", () => emitCrop(ax, "max"));
+    });
+
+    resetFiltersBtn.addEventListener("click", () => this.callbacks.onResetFilters());
+    exportC4DBtn.addEventListener("click", () => this.callbacks.onExportC4D());
+    exportSplatBtn.addEventListener("click", () => this.callbacks.onExportSplat());
+    exportPlyBtn.addEventListener("click", () => this.callbacks.onExportPly());
+    this.recClipBtn.addEventListener("click", () => this.callbacks.onToggleRecord());
+
+    this.directorToggleBtn.addEventListener("click", () => {
+      this.directorExpanded = !this.directorExpanded;
+      this.directorBody.classList.toggle("collapsed", !this.directorExpanded);
+      this.directorToggleBtn.setAttribute("aria-expanded", String(this.directorExpanded));
+    });
+    addKfBtn.addEventListener("click", () => this.callbacks.onAddKeyframe());
+    clearKfBtn.addEventListener("click", () => this.callbacks.onClearKeyframes());
+    this.previewPathBtn.addEventListener("click", () => this.callbacks.onTogglePreviewPath());
+    this.renderPathBtn.addEventListener("click", () => this.callbacks.onRenderPath());
 
     this.cameraSelect.addEventListener("change", () =>
       this.callbacks.onCamera(this.cameraSelect.value as CameraPreset)
@@ -231,9 +472,12 @@ export class TelemetryHUD {
       event.preventDefault();
       this.dragDepth = 0;
       this.dropOverlay.classList.remove("active");
-      const file = event.dataTransfer?.files?.[0];
-      if (file) {
-        this.callbacks.onUploadFile(file);
+      const files = event.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      if (Array.from(files).some(isSplatImportFile)) {
+        this.callbacks.onOpenSplatFiles(files);
+      } else {
+        this.callbacks.onUploadVideo(files[0]);
       }
     });
   }
@@ -243,8 +487,84 @@ export class TelemetryHUD {
     this.callbacks.onMode(mode);
   }
 
-  setSource(source: StreamSource): void {
-    this.sourceButtons.forEach((item) => item.classList.toggle("active", item.dataset.source === source));
+  syncFilterUI(params: SplatFilterParams): void {
+    this.opaSlider.value = params.minOpacity.toFixed(2);
+    this.opaValEl.textContent = params.minOpacity.toFixed(2);
+    this.scaleSlider.value = String(Math.round(params.maxScalePct));
+    this.scaleValEl.textContent = `${Math.round(params.maxScalePct)}%`;
+    this.cropSliders.xmin.value = params.cropMin[0].toFixed(2);
+    this.cropSliders.ymin.value = params.cropMin[1].toFixed(2);
+    this.cropSliders.zmin.value = params.cropMin[2].toFixed(2);
+    this.cropSliders.xmax.value = params.cropMax[0].toFixed(2);
+    this.cropSliders.ymax.value = params.cropMax[1].toFixed(2);
+    this.cropSliders.zmax.value = params.cropMax[2].toFixed(2);
+    this.cropBoxVisible = params.showCropBox;
+    this.cropBoxBtn.classList.toggle("active", params.showCropBox);
+    this.cropBoxBtn.setAttribute("aria-pressed", String(params.showCropBox));
+    this.cropBoxBtn.textContent = params.showCropBox ? "HIDE BOX" : "SHOW BOX";
+  }
+
+  setCleanStats(stats: SplatCleanStats): void {
+    const keptPct = stats.total > 0 ? Math.round((stats.kept / stats.total) * 100) : 100;
+    this.cleanerBadgeEl.textContent = `${keptPct}%`;
+    this.cleanerStatsEl.textContent = `Kept: ${stats.kept.toLocaleString()} / ${stats.total.toLocaleString()} (${stats.removedPct.toFixed(1)}% removed) · ${stats.estimatedMb.toFixed(1)} MB`;
+  }
+
+  setRecordingState(recording: boolean, elapsedSec = 0): void {
+    this.recClipBtn.classList.toggle("recording", recording);
+    if (recording) {
+      const s = Math.floor(elapsedSec);
+      const mm = String(Math.floor(s / 60)).padStart(2, "0");
+      const ss = String(s % 60).padStart(2, "0");
+      this.recClipBtn.textContent = `STOP ${mm}:${ss}`;
+    } else {
+      this.recClipBtn.textContent = "REC CLIP";
+    }
+  }
+
+  setDirectorKeyframes(keyframes: readonly CameraKeyframe[]): void {
+    this.directorCountEl.textContent = `${keyframes.length} KF`;
+    if (keyframes.length === 0) {
+      this.kfListEl.innerHTML = `<div class="kf-empty">Capture 2+ keyframes for spline orbit or 4D dolly</div>`;
+      return;
+    }
+    this.kfListEl.innerHTML = "";
+    keyframes.forEach((kf, idx) => {
+      const row = document.createElement("div");
+      row.className = "kf-row";
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "kf-jump-btn";
+      jumpBtn.textContent = `KF ${idx + 1} · t=${kf.sceneTime.toFixed(2)}`;
+      jumpBtn.title = "Jump camera & timeline to this keyframe";
+      jumpBtn.addEventListener("click", () => this.callbacks.onJumpKeyframe(kf.id));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "kf-del-btn";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete keyframe";
+      delBtn.addEventListener("click", () => this.callbacks.onDeleteKeyframe(kf.id));
+
+      row.append(jumpBtn, delBtn);
+      this.kfListEl.appendChild(row);
+    });
+  }
+
+  setDirectorState(mode: "idle" | "preview" | "render", progressPct = 0): void {
+    this.previewPathBtn.classList.toggle("active", mode === "preview");
+    this.renderPathBtn.classList.toggle("recording", mode === "render");
+    if (mode === "preview") {
+      this.previewPathBtn.textContent = `STOP (${Math.round(progressPct)}%)`;
+      this.renderPathBtn.textContent = "RENDER PATH (.WEBM)";
+    } else if (mode === "render") {
+      this.previewPathBtn.textContent = "PREVIEW PATH";
+      this.renderPathBtn.textContent = `REC ${Math.round(progressPct)}%`;
+    } else {
+      this.previewPathBtn.textContent = "PREVIEW PATH";
+      this.renderPathBtn.textContent = "RENDER PATH (.WEBM)";
+    }
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -381,7 +701,11 @@ export class TelemetryHUD {
   setConnection(connected: boolean, message: string): void {
     this.statusDot.classList.toggle("online", connected);
     const upper = message.toUpperCase();
-    this.statusText.textContent = connected ? (upper.includes("STATIC") ? "STATIC 4D REPLAY" : "LIVE") : upper;
+    this.statusText.textContent = connected
+      ? upper.includes("STATIC") || upper.includes("LOCAL")
+        ? upper
+        : "LIVE"
+      : upper;
   }
 
   setSpatialMemory(objects: TrackedObjectMemory[]): void {

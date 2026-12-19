@@ -142,14 +142,7 @@ def test_source_switch_and_upload_ingest_endpoints(tmp_path: Path) -> None:
     uploaded_files = [Path("uploads/test_api_upload.mp4"), Path("uploads/test_api_upload.c4d"), Path("uploads/test_api_upload.splat")]
     try:
         with TestClient(app) as client:
-            # 1. Source switch control endpoint (handles absent or present webcam gracefully + returns to replay)
-            r_cam = client.post("/api/control", json={"action": "set_source", "source": "webcam"})
-            assert r_cam.status_code == 200
-            cam_body = r_cam.json()
-            assert cam_body["source"] in ("webcam", "replay")
-            if cam_body["ok"] is False:
-                assert cam_body["error"] is not None
-
+            # 1. Replay source control endpoint returns cleanly with webcam disabled
             r_rep = client.post("/api/control", json={"action": "set_source", "source": "replay"})
             assert r_rep.status_code == 200
             assert r_rep.json()["ok"] is True

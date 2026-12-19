@@ -37,3 +37,14 @@ frontend/node_modules/
 frontend/dist/
 chrono-splat-4d/
 !frontend/public/demo.c4d
+
+.venv/
+.pytest_cache/
+data/
+outputs/
+uploads/
+*.mp4
+frontend/node_modules/
+frontend/dist/
+chrono-splat-4d/
+!frontend/public/demo.c4d

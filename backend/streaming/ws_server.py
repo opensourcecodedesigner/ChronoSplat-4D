@@ -30,7 +30,6 @@ from backend.pipeline.scene_data import build_kinematic_4d_dataset
 from backend.pipeline.trainer_4d import Dynamic4DTrainer
 from backend.pipeline.video_ingest import ingest_video
 from backend.streaming.protocol import TelemetryPacket, encode_stream_frame
-from backend.streaming.webcam_4d import LiveWebcam4DEngine
 
 
 @dataclass
@@ -45,11 +44,11 @@ class PlaybackState:
 
 
 class ControlCommand(BaseModel):
-    """HTTP/WS control message schema supporting playback, forecast, and source switching."""
+    """HTTP/WS control message schema supporting playback and forecast controls."""
 
     cmd: str | None = None
     action: str | None = None
-    source: Literal["replay", "webcam"] | None = None
+    source: Literal["replay"] | None = None
     t: float | None = None
     speed: float | None = None
     horizon_sec: float | None = None
@@ -69,7 +68,7 @@ class EngineRuntime:
         self.cfg = cfg
         self.device = torch.device(cfg.hardware.device if torch.cuda.is_available() else "cpu")
         self.playback = PlaybackState(horizon_sec=cfg.forecaster.horizon_sec)
-        self.source: Literal["replay", "webcam"] = "replay"
+        self.source: Literal["replay"] = "replay"
         self._state_lock = threading.RLock()
         self._ingest_iters = ingest_iters
 
@@ -91,13 +90,6 @@ class EngineRuntime:
         self._ghost_idx: torch.Tensor | None = None
         self._ghost_offsets: torch.Tensor | None = None
 
-        self._webcam_engine = LiveWebcam4DEngine(
-            device=self.device,
-            max_splats=38_000,
-            max_ghost_splats=8_192,
-            max_world_scale=0.022,
-        )
-        self._webcam_splats = 0
         self._last_error: str | None = None
         self._status_seq = 0
         self._ingest_status: dict[str, Any] = {
@@ -215,8 +207,6 @@ class EngineRuntime:
 
     @property
     def active_splats(self) -> int:
-        if self.source == "webcam" and self._webcam_splats > 0:
-            return self._webcam_splats
         if self.replay_opacities_u8 is not None:
             return int(self.replay_opacities_u8.shape[0])
         if self.store is not None:
@@ -256,8 +246,6 @@ class EngineRuntime:
     def hot_swap_replay(self, replay_path: Path) -> None:
         """Load a newly ingested .c4d archive on the fly without restarting the server."""
         with self._state_lock:
-            if self._webcam_engine.is_open:
-                self._webcam_engine.close()
             self._load_replay(replay_path)
             self.source = "replay"
             self.playback.playing = True
@@ -269,9 +257,6 @@ class EngineRuntime:
         with self._state_lock:
             if self._ingest_status.get("status") == "processing":
                 raise RuntimeError("An upload ingestion job is already in progress.")
-            if self._webcam_engine.is_open:
-                self._webcam_engine.close()
-                self.source = "replay"
             self._set_ingest_status("processing", 2, f"Queued {video_path.name}...")
 
         def _worker() -> None:
@@ -307,7 +292,7 @@ class EngineRuntime:
 
     @torch.no_grad()
     def step_and_encode(self, dt_wall: float) -> bytes:
-        """Advance playback or webcam depth inference and encode CS4D packet."""
+        """Advance replay or live 4D model playback and encode CS4D packet."""
         with self._state_lock:
             self.playback.frame_id += 1
             t0 = time.perf_counter()
@@ -316,132 +301,103 @@ class EngineRuntime:
             ghost_indices: torch.Tensor | None = None
             ghost_positions: torch.Tensor | None = None
 
-            if self.source == "webcam" and self._webcam_engine.is_open:
-                try:
-                    w_pkt = self._webcam_engine.step(
-                        dt_wall,
-                        horizon_sec=self.playback.horizon_sec,
-                        num_future_steps=self.cfg.forecaster.num_future_steps,
+            if self.playback.playing:
+                dt_clamped = min(max(dt_wall, 0.001), 0.1)
+                dt_norm = (dt_clamped * self.playback.speed) / max(0.1, self.cfg.streaming.playback_duration_sec)
+                self.playback.t_norm = (self.playback.t_norm + dt_norm) % 1.0
+
+            if self.replay_frames is not None:
+                assert self.replay_opacities_u8 is not None and self.replay_rgb_u8 is not None
+                idx = min(
+                    len(self.replay_frames) - 1,
+                    int(round(self.playback.t_norm * (len(self.replay_frames) - 1))),
+                )
+                if self._replay_gpu_frames is not None:
+                    gfr = self._replay_gpu_frames[idx]
+                    means = gfr["means"]
+                    scales = gfr["scales"]
+                    quats = gfr["quats"]
+                    anc_idx = gfr["anc_idx"]
+                    assert means is not None and scales is not None and quats is not None and anc_idx is not None
+                    anc_pos = (
+                        means[anc_idx]
+                        if anc_idx.numel() > 0
+                        else torch.empty((0, 3), dtype=torch.float16, device=self.device)
                     )
-                    means = w_pkt.means
-                    scales = w_pkt.scales
-                    quats = w_pkt.quats
-                    rgb_u8 = w_pkt.rgb_u8
-                    opa_u8 = w_pkt.opa_u8
-                    anc_pos = w_pkt.anc_pos
-                    fut_pos = w_pkt.fut_pos
-                    conf = w_pkt.conf
-                    ghost_offsets = w_pkt.ghost_offsets
-                    ghost_indices = w_pkt.ghost_indices
-                    ghost_positions = w_pkt.ghost_positions
-                    self._webcam_splats = int(means.shape[0])
-                    if self.playback.playing:
-                        self.playback.t_norm = (
-                            self.playback.t_norm + min(max(dt_wall, 0.005), 0.1) * 0.25
-                        ) % 1.0
-                except Exception as exc:
-                    self._last_error = f"Webcam stream error: {exc}"
-                    self._webcam_engine.close()
-                    self.source = "replay"
-
-            if self.source != "webcam":
-                if self.playback.playing:
-                    dt_clamped = min(max(dt_wall, 0.001), 0.1)
-                    dt_norm = (dt_clamped * self.playback.speed) / max(0.1, self.cfg.streaming.playback_duration_sec)
-                    self.playback.t_norm = (self.playback.t_norm + dt_norm) % 1.0
-
-                if self.replay_frames is not None:
-                    assert self.replay_opacities_u8 is not None and self.replay_rgb_u8 is not None
-                    idx = min(
-                        len(self.replay_frames) - 1,
-                        int(round(self.playback.t_norm * (len(self.replay_frames) - 1))),
-                    )
-                    if self._replay_gpu_frames is not None:
-                        gfr = self._replay_gpu_frames[idx]
-                        means = gfr["means"]
-                        scales = gfr["scales"]
-                        quats = gfr["quats"]
-                        anc_idx = gfr["anc_idx"]
-                        assert means is not None and scales is not None and quats is not None and anc_idx is not None
-                        anc_pos = (
-                            means[anc_idx]
-                            if anc_idx.numel() > 0
-                            else torch.empty((0, 3), dtype=torch.float16, device=self.device)
-                        )
-                        fut_pos = gfr["fut_pos"]
-                        assert fut_pos is not None
-                        conf = torch.ones((anc_pos.shape[0],), dtype=torch.float32, device=self.device)
-                        if (
-                            self.replay_ghost_offsets is not None
-                            and self.replay_ghost_indices is not None
-                            and gfr["ghost_pos"] is not None
-                        ):
-                            ghost_offsets = self.replay_ghost_offsets
-                            ghost_indices = self.replay_ghost_indices
-                            ghost_positions = gfr["ghost_pos"]
-                    else:
-                        fr = self.replay_frames[idx]
-                        means = torch.from_numpy(fr.means_f16)
-                        scales = torch.from_numpy(fr.scales_f16)
-                        quats = torch.from_numpy(fr.quats_f16)
-                        anc_idx = torch.from_numpy(fr.anchor_indices.astype("int64"))
-                        anc_pos = means[anc_idx] if anc_idx.numel() > 0 else torch.empty((0, 3), dtype=torch.float16)
-                        fut_pos = torch.from_numpy(fr.future_positions_f16)
-                        conf = torch.ones((anc_pos.shape[0],), dtype=torch.float32)
-                        if (
-                            self.replay_ghost_offsets is not None
-                            and self.replay_ghost_indices is not None
-                            and fr.ghost_positions_f16 is not None
-                        ):
-                            ghost_offsets = self.replay_ghost_offsets
-                            ghost_indices = self.replay_ghost_indices
-                            ghost_positions = torch.from_numpy(fr.ghost_positions_f16)
-                    rgb_u8 = self.replay_rgb_u8
-                    opa_u8 = self.replay_opacities_u8
-                else:
-                    assert self.store is not None and self.deform_net is not None and self.forecaster is not None
-                    assert self._stream_idx is not None and self._stream_rgb_u8 is not None and self._stream_opa_u8 is not None
-                    self.forecaster.cfg.horizon_sec = max(0.15, self.playback.horizon_sec)
-                    c_means = self.store.means[self._stream_idx]
-                    c_scales_raw = self.store.scales_raw[self._stream_idx]
-                    c_quats = self.store.quats[self._stream_idx]
-
-                    with torch.amp.autocast(
-                        device_type="cuda" if self.device.type == "cuda" else "cpu",
-                        dtype=self.cfg.hardware.torch_dtype,
-                        enabled=self.device.type == "cuda" and self.cfg.hardware.mixed_precision,
+                    fut_pos = gfr["fut_pos"]
+                    assert fut_pos is not None
+                    conf = torch.ones((anc_pos.shape[0],), dtype=torch.float32, device=self.device)
+                    if (
+                        self.replay_ghost_offsets is not None
+                        and self.replay_ghost_indices is not None
+                        and gfr["ghost_pos"] is not None
                     ):
-                        state = self.deform_net(
-                            c_means,
-                            c_scales_raw,
-                            c_quats,
-                            self.playback.t_norm,
-                            min_scale=self.cfg.gaussian_store.min_world_scale,
-                            max_scale=self.cfg.gaussian_store.max_world_scale,
-                        )
-                        forecast = self.forecaster.forecast(
+                        ghost_offsets = self.replay_ghost_offsets
+                        ghost_indices = self.replay_ghost_indices
+                        ghost_positions = gfr["ghost_pos"]
+                else:
+                    fr = self.replay_frames[idx]
+                    means = torch.from_numpy(fr.means_f16)
+                    scales = torch.from_numpy(fr.scales_f16)
+                    quats = torch.from_numpy(fr.quats_f16)
+                    anc_idx = torch.from_numpy(fr.anchor_indices.astype("int64"))
+                    anc_pos = means[anc_idx] if anc_idx.numel() > 0 else torch.empty((0, 3), dtype=torch.float16)
+                    fut_pos = torch.from_numpy(fr.future_positions_f16)
+                    conf = torch.ones((anc_pos.shape[0],), dtype=torch.float32)
+                    if (
+                        self.replay_ghost_offsets is not None
+                        and self.replay_ghost_indices is not None
+                        and fr.ghost_positions_f16 is not None
+                    ):
+                        ghost_offsets = self.replay_ghost_offsets
+                        ghost_indices = self.replay_ghost_indices
+                        ghost_positions = torch.from_numpy(fr.ghost_positions_f16)
+                rgb_u8 = self.replay_rgb_u8
+                opa_u8 = self.replay_opacities_u8
+            else:
+                assert self.store is not None and self.deform_net is not None and self.forecaster is not None
+                assert self._stream_idx is not None and self._stream_rgb_u8 is not None and self._stream_opa_u8 is not None
+                self.forecaster.cfg.horizon_sec = max(0.15, self.playback.horizon_sec)
+                c_means = self.store.means[self._stream_idx]
+                c_scales_raw = self.store.scales_raw[self._stream_idx]
+                c_quats = self.store.quats[self._stream_idx]
+
+                with torch.amp.autocast(
+                    device_type="cuda" if self.device.type == "cuda" else "cpu",
+                    dtype=self.cfg.hardware.torch_dtype,
+                    enabled=self.device.type == "cuda" and self.cfg.hardware.mixed_precision,
+                ):
+                    state = self.deform_net(
+                        c_means,
+                        c_scales_raw,
+                        c_quats,
+                        self.playback.t_norm,
+                        min_scale=self.cfg.gaussian_store.min_world_scale,
+                        max_scale=self.cfg.gaussian_store.max_world_scale,
+                    )
+                    forecast = self.forecaster.forecast(
+                        self.deform_net,
+                        c_means,
+                        self.playback.t_norm,
+                        stride=self.cfg.streaming.trajectory_stride,
+                    )
+                    if self._ghost_idx is not None and self._ghost_offsets is not None and self._ghost_idx.numel() > 0:
+                        ghost_offsets = self._ghost_offsets
+                        ghost_indices = self._ghost_idx
+                        ghost_positions = self.forecaster.predict_ghost_echoes(
                             self.deform_net,
-                            c_means,
+                            c_means[self._ghost_idx],
                             self.playback.t_norm,
-                            stride=self.cfg.streaming.trajectory_stride,
+                            offsets_sec=DEFAULT_GHOST_OFFSETS_SEC,
                         )
-                        if self._ghost_idx is not None and self._ghost_offsets is not None and self._ghost_idx.numel() > 0:
-                            ghost_offsets = self._ghost_offsets
-                            ghost_indices = self._ghost_idx
-                            ghost_positions = self.forecaster.predict_ghost_echoes(
-                                self.deform_net,
-                                c_means[self._ghost_idx],
-                                self.playback.t_norm,
-                                offsets_sec=DEFAULT_GHOST_OFFSETS_SEC,
-                            )
-                    means = state.means
-                    scales = state.scales
-                    quats = state.quats
-                    rgb_u8 = self._stream_rgb_u8
-                    opa_u8 = self._stream_opa_u8
-                    anc_pos = forecast.current_positions
-                    fut_pos = forecast.future_positions
-                    conf = forecast.confidences
+                means = state.means
+                scales = state.scales
+                quats = state.quats
+                rgb_u8 = self._stream_rgb_u8
+                opa_u8 = self._stream_opa_u8
+                anc_pos = forecast.current_positions
+                fut_pos = forecast.future_positions
+                conf = forecast.confidences
 
             latency_ms = (time.perf_counter() - t0) * 1000.0
             vram_gb = (
@@ -484,21 +440,8 @@ class EngineRuntime:
             error_msg: str | None = None
 
             if op == "set_source" and cmd.source is not None:
-                if cmd.source == "webcam":
-                    try:
-                        self._webcam_engine.open(0)
-                        self.source = "webcam"
-                        self._last_error = None
-                    except Exception as exc:
-                        ok = False
-                        error_msg = str(exc)
-                        self._last_error = error_msg
-                        self.source = "replay"
-                else:
-                    self._webcam_engine.close()
-                    self.source = "replay"
-                    self._webcam_splats = 0
-                    self._last_error = None
+                self.source = "replay"
+                self._last_error = None
             elif op == "play":
                 self.playback.playing = True
             elif op == "pause":
@@ -540,9 +483,6 @@ def create_app(
         if "rt" not in state_holder:
             state_holder["rt"] = EngineRuntime(engine_cfg, replay_path=replay_path, train_iters=train_iters)
         yield
-        rt = state_holder.get("rt")
-        if rt is not None and rt._webcam_engine.is_open:
-            rt._webcam_engine.close()
 
     app = FastAPI(title="ChronoSplat-4D Streaming Server", version="0.2.0", lifespan=lifespan)
     app.add_middleware(

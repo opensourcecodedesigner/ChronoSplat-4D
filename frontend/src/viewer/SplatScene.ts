@@ -28,11 +28,13 @@ export class SplatScene {
   private readonly resizeObserver: ResizeObserver;
   private renderMode: RenderMode = "echo";
   private previousMeans = new Float32Array(0);
+  private rawAlphas = new Uint8Array(0);
+  private lastNumSplats = 0;
   private orbiting = false;
   private orbitAngle = 0;
   private orbitCenter = new THREE.Vector3();
   private orbitRadius = 3;
-  private framingScale = 1.0;
+  private directorOverride = false;
   private onTickCallback: ((nowMs: number) => void) | null = null;
 
   constructor(private readonly container: HTMLElement) {
@@ -95,11 +97,12 @@ export class SplatScene {
     this.startLoop();
   }
 
-  async applyFrame(frame: DecodedSplatFrame): Promise<void> {
+  async applyFrame(frame: DecodedSplatFrame, filterMask?: Uint8Array | null): Promise<void> {
     const n = frame.telemetry.numSplats;
     if (n === 0 || this.buildingInitial) {
       return;
     }
+    this.lastNumSplats = n;
     if (this.previousMeans.length !== n * 3) this.previousMeans = frame.means.slice(0, n * 3);
 
     if (!this.initialized || !this.splatBuffer || n > this.allocatedSplats) {
@@ -107,7 +110,7 @@ export class SplatScene {
       try {
         const allocCount = Math.max(n, 150_000);
         const { splatBuffer, splatBufferDataOffsetBytes } = SplatBuffer.preallocateUncompressed(allocCount, 0);
-        this.writeSplatsToBuffer(splatBuffer.bufferData, splatBufferDataOffsetBytes, allocCount, frame);
+        this.writeSplatsToBuffer(splatBuffer.bufferData, splatBufferDataOffsetBytes, allocCount, frame, filterMask);
 
         const centroid = this.computeCloudCenter(frame.means, n);
         splatBuffer.sceneCenter.copy(centroid);
@@ -129,6 +132,10 @@ export class SplatScene {
 
         this.splatBuffer = splatBuffer;
         this.allocatedSplats = allocCount;
+        this.rawAlphas = new Uint8Array(allocCount);
+        for (let i = 0; i < n; i++) {
+          this.rawAlphas[i] = frame.rgba[i * 4 + 3];
+        }
         this.workerCenters = new Int32Array(allocCount * 4);
         this.workerSceneIndexes = new Uint32Array(allocCount);
         this.initialized = true;
@@ -155,6 +162,16 @@ export class SplatScene {
       frame
     );
     this.applyRenderMode(baseData.colors, frame);
+    if (this.rawAlphas.length < this.allocatedSplats) {
+      this.rawAlphas = new Uint8Array(this.allocatedSplats);
+    }
+    for (let i = 0; i < n; i++) {
+      const a = baseData.colors[i * 4 + 3];
+      this.rawAlphas[i] = a;
+      if (filterMask && filterMask[i] === 0) {
+        baseData.colors[i * 4 + 3] = 0;
+      }
+    }
     if (!this.cameraFramed) {
       const centroid = this.computeCloudCenter(frame.means, n);
       this.frameCameraOnCloud(frame.means, n, centroid);
@@ -210,15 +227,43 @@ export class SplatScene {
     this.previousMeans.set(frame.means.subarray(0, n * 3));
   }
 
+  applyFilterMask(filterMask: Uint8Array, numSplats = this.lastNumSplats): void {
+    const mesh = this.dropInViewer.splatMesh;
+    const baseData = mesh?.splatDataTextures?.baseData;
+    if (!mesh || !baseData?.colors || numSplats <= 0) return;
+    const count = Math.min(numSplats, this.allocatedSplats, filterMask.length);
+    for (let i = 0; i < count; i++) {
+      baseData.colors[i * 4 + 3] = filterMask[i] !== 0 ? this.rawAlphas[i] : 0;
+    }
+    mesh.updateDataTexturesFromBaseData(0, Math.max(0, count - 1));
+    this.dropInViewer.viewer.forceRenderNextFrame();
+  }
+
   setRenderMode(mode: RenderMode): void { this.renderMode = mode; }
 
   setGridVisible(visible: boolean): void { this.grid.visible = visible; }
 
   setOnTick(cb: ((nowMs: number) => void) | null): void { this.onTickCallback = cb; }
 
-  setSourceMode(source: "replay" | "webcam"): void {
-    this.framingScale = source === "webcam" ? 0.55 : 1.0;
-    this.cameraFramed = false;
+  setDirectorOverride(active: boolean): void {
+    this.directorOverride = active;
+    if (active) {
+      this.orbiting = false;
+      this.controls.enabled = false;
+    } else {
+      this.controls.enabled = true;
+      this.controls.update();
+    }
+  }
+
+  jumpToCamera(pos: THREE.Vector3, target: THREE.Vector3): void {
+    this.orbiting = false;
+    this.camera.up.set(0, 1, 0);
+    this.controls.enabled = true;
+    this.camera.position.copy(pos);
+    this.controls.target.copy(target);
+    this.camera.lookAt(target);
+    this.controls.update();
   }
 
   resetCameraFraming(): void { this.cameraFramed = false; }
@@ -228,7 +273,7 @@ export class SplatScene {
     this.camera.up.set(0, 1, 0);
     if (preset === "ego") {
       this.controls.enabled = true;
-      this.camera.position.copy(this.controls.target).add(new THREE.Vector3(0, 0.24 * this.framingScale, 0.9 * this.framingScale));
+      this.camera.position.copy(this.controls.target).add(new THREE.Vector3(0, 0.24, 0.9));
     } else if (preset === "chase") {
       this.controls.enabled = true;
       this.camera.position.copy(this.controls.target).add(new THREE.Vector3(0.15, 0.65, 2.1));
@@ -340,7 +385,8 @@ export class SplatScene {
     buffer: ArrayBuffer,
     offsetBytes: number,
     allocatedCount: number,
-    frame: DecodedSplatFrame
+    frame: DecodedSplatFrame,
+    filterMask?: Uint8Array | null
   ): void {
     const n = frame.telemetry.numSplats;
     const { means, scales, quats, rgba } = frame;
@@ -369,7 +415,7 @@ export class SplatScene {
       u8View[uBase] = rgba[qIdx];
       u8View[uBase + 1] = rgba[qIdx + 1];
       u8View[uBase + 2] = rgba[qIdx + 2];
-      u8View[uBase + 3] = rgba[qIdx + 3];
+      u8View[uBase + 3] = filterMask && filterMask[i] === 0 ? 0 : rgba[qIdx + 3];
     }
 
     for (let i = n; i < allocatedCount; i++) {
@@ -408,8 +454,8 @@ export class SplatScene {
       }
     }
     const radius = Math.min(8.0, Math.max(1.2, Math.sqrt(maxR2)));
-    const heightScale = this.framingScale < 1.0 ? 0.14 : 0.45;
-    const distScale = 1.65 * this.framingScale;
+    const heightScale = 0.45;
+    const distScale = 1.65;
     this.controls.target.copy(center);
     this.camera.position.set(center.x, center.y + radius * heightScale, center.z + radius * distScale);
     this.controls.update();
@@ -429,12 +475,14 @@ export class SplatScene {
       if (this.onTickCallback) {
         this.onTickCallback(performance.now());
       }
-      if (this.orbiting) {
+      if (!this.directorOverride && this.orbiting) {
         this.orbitAngle += 0.003;
         this.camera.position.set(this.orbitCenter.x + Math.sin(this.orbitAngle) * this.orbitRadius, this.orbitCenter.y + this.orbitRadius * 0.24, this.orbitCenter.z + Math.cos(this.orbitAngle) * this.orbitRadius);
         this.camera.lookAt(this.orbitCenter);
       }
-      this.controls.update();
+      if (!this.directorOverride) {
+        this.controls.update();
+      }
       this.renderer.render(this.scene, this.camera);
     };
     tick();

@@ -37,8 +37,38 @@ export type ControlPayload =
   | { cmd: "pause" }
   | { cmd: "set_time"; t: number }
   | { cmd: "set_speed"; speed: number }
-  | { cmd: "set_horizon"; horizon_sec: number; forecast_sec?: number }
-  | { action: "set_source"; source: "replay" | "webcam" };
+  | { cmd: "set_horizon"; horizon_sec: number; forecast_sec?: number };
+
+export interface ArchiveFrameSnapshot {
+  timestampNorm: number;
+  means: Float32Array;
+  scales: Float32Array;
+  quats: Float32Array;
+  rgba: Uint8Array;
+  anchorIndices: Uint32Array;
+  futurePositions: Float32Array;
+  ghostPositions: Float32Array;
+}
+
+export interface ArchiveStaticMeta {
+  opacitiesU8: Uint8Array;
+  rgbU8: Uint8Array;
+  ghostOffsetsSec: Float32Array;
+  ghostIndices: Uint32Array;
+}
+
+export interface Playable4DArchive {
+  readonly version: number;
+  readonly numSplats: number;
+  readonly numFrames: number;
+  readonly numFutureSteps: number;
+  readonly horizonSec: number;
+  readonly numGhostOffsets: number;
+  readonly numGhostSplats: number;
+  decodeKeyframe(tNorm: number, frameId: number, horizonSec: number, fps: number): DecodedSplatFrame;
+  getStaticMeta(): ArchiveStaticMeta;
+  getFrameSnapshot(frameIdx: number): ArchiveFrameSnapshot;
+}
 
 export interface IngestStatusMessage {
   type: "ingest_status";
@@ -119,7 +149,7 @@ function readMagic(view: DataView, offset = 0): string {
   );
 }
 
-function decodeF16Range(
+export function decodeF16ToFloat32Array(
   buffer: ArrayBuffer,
   view: DataView,
   byteOffset: number,
@@ -137,6 +167,16 @@ function decodeF16Range(
       out[i] = lut[view.getUint16(byteOffset + i * 2, true)];
     }
   }
+}
+
+function decodeF16Range(
+  buffer: ArrayBuffer,
+  view: DataView,
+  byteOffset: number,
+  count: number,
+  out: Float32Array
+): void {
+  decodeF16ToFloat32Array(buffer, view, byteOffset, count, out);
 }
 
 class FrameScratchPool {
@@ -313,7 +353,7 @@ interface C4DFrameDescriptor {
 /**
  * Zero-copy C4D1 (v1 & v2) archive parser and 30 FPS playback engine for static deployments.
  */
-export class C4DStaticArchive {
+export class C4DStaticArchive implements Playable4DArchive {
   readonly version: number;
   readonly numSplats: number;
   readonly numFrames: number;
@@ -324,6 +364,8 @@ export class C4DStaticArchive {
 
   private readonly buffer: ArrayBuffer;
   private readonly view: DataView;
+  private readonly opacitiesU8: Uint8Array;
+  private readonly rgbU8: Uint8Array;
   private readonly staticRgba: Uint8Array;
   private readonly ghostOffsetsSec: Float32Array;
   private readonly ghostIndices: Uint32Array;
@@ -377,6 +419,8 @@ export class C4DStaticArchive {
     off += n;
     const rgbView = new Uint8Array(buffer, off, n * 3);
     off += n * 3;
+    this.opacitiesU8 = opaView.slice();
+    this.rgbU8 = rgbView.slice();
 
     // Interleave RGB + opacity once on load so frame decoding stays zero-allocation
     this.staticRgba = new Uint8Array(n * 4);
@@ -501,6 +545,56 @@ export class C4DStaticArchive {
       ghostPositions: pool.ghostPositions
     };
   }
+
+  getStaticMeta(): ArchiveStaticMeta {
+    return {
+      opacitiesU8: this.opacitiesU8,
+      rgbU8: this.rgbU8,
+      ghostOffsetsSec: this.ghostOffsetsSec,
+      ghostIndices: this.ghostIndices
+    };
+  }
+
+  getFrameSnapshot(frameIdx: number): ArchiveFrameSnapshot {
+    const idx = Math.min(this.numFrames - 1, Math.max(0, frameIdx));
+    const desc = this.frames[idx];
+    const n = this.numSplats;
+    const m = desc.numAnchors;
+    const s = this.numFutureSteps;
+    const g = this.numGhostOffsets;
+    const k = this.numGhostSplats;
+
+    const means = new Float32Array(n * 3);
+    const scales = new Float32Array(n * 3);
+    const quats = new Float32Array(n * 4);
+    decodeF16Range(this.buffer, this.view, desc.meansOff, n * 3, means);
+    decodeF16Range(this.buffer, this.view, desc.scalesOff, n * 3, scales);
+    decodeF16Range(this.buffer, this.view, desc.quatsOff, n * 4, quats);
+
+    const anchorIndices = new Uint32Array(m);
+    for (let a = 0; a < m; a++) {
+      anchorIndices[a] = this.view.getUint32(desc.ancIdxOff + a * 4, true);
+    }
+    const futurePositions = new Float32Array(m * s * 3);
+    if (m > 0 && s > 0) {
+      decodeF16Range(this.buffer, this.view, desc.futOff, m * s * 3, futurePositions);
+    }
+    const ghostPositions = new Float32Array(g * k * 3);
+    if (desc.ghostOff > 0 && g > 0 && k > 0) {
+      decodeF16Range(this.buffer, this.view, desc.ghostOff, g * k * 3, ghostPositions);
+    }
+
+    return {
+      timestampNorm: desc.timestampNorm,
+      means,
+      scales,
+      quats,
+      rgba: this.staticRgba,
+      anchorIndices,
+      futurePositions,
+      ghostPositions
+    };
+  }
 }
 
 export interface StreamClientOptions {
@@ -520,7 +614,8 @@ export class StreamClient {
   private connectTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private staticTimer: number | null = null;
-  private staticArchive: C4DStaticArchive | null = null;
+  private staticArchive: Playable4DArchive | null = null;
+  private staticLabel = "STATIC 4D REPLAY";
   private staticActive = false;
   private staticLoading = false;
   private hasEverConnectedWs = false;
@@ -564,6 +659,49 @@ export class StreamClient {
 
   isStaticMode(): boolean {
     return this.staticActive;
+  }
+
+  getActiveArchive(): Playable4DArchive | null {
+    return this.staticActive ? this.staticArchive : null;
+  }
+
+  loadArchive(archive: Playable4DArchive, label = "LOCAL 4D STUDIO"): void {
+    if (this.disposed) return;
+    this.clearConnectTimer();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.hasEverConnectedWs = false;
+      this.teardownSocket(this.ws);
+    }
+    this.staticArchive = archive;
+    this.staticLabel = label;
+    this.staticHorizonSec = archive.horizonSec;
+    this.staticActive = true;
+    this.staticPlaying = true;
+    this.staticTNorm = 0.0;
+    this.staticFrameId = 0;
+    this.staticLastTickMs = performance.now();
+    this.onModeChanged?.(true);
+    this.onSpatialMemory?.({ type: "spatial_memory", t: 0, objects: [] });
+    this.onStatus(true, label);
+    this.emitStaticFrame(STATIC_TARGET_FPS);
+    this.startStaticLoop();
+  }
+
+  async reloadDefaultDemo(): Promise<void> {
+    this.staticArchive = null;
+    this.staticActive = false;
+    this.staticLabel = "STATIC 4D REPLAY";
+    this.stopStaticLoop();
+    if (!this.forceStatic) {
+      this.hasEverConnectedWs = false;
+      this.connect();
+    } else {
+      await this.activateStaticReplay();
+    }
   }
 
   connect(): void {
@@ -695,13 +833,14 @@ export class StreamClient {
       }
 
       this.staticActive = true;
+      this.staticLabel = "STATIC 4D REPLAY";
       this.staticPlaying = true;
       this.staticTNorm = 0.0;
       this.staticFrameId = 0;
       this.staticLastTickMs = performance.now();
       this.onModeChanged?.(true);
       this.onSpatialMemory?.({ type: "spatial_memory", t: 0, objects: [] });
-      this.onStatus(true, "STATIC 4D REPLAY");
+      this.onStatus(true, this.staticLabel);
       this.emitStaticFrame(STATIC_TARGET_FPS);
       this.startStaticLoop();
     } catch (err) {
